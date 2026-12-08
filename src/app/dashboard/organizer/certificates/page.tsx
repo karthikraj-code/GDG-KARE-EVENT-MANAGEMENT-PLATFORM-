@@ -41,8 +41,17 @@ import {
     Mail,
     Send,
     Loader2,
-    Code
+    Code,
+    Hash
 } from 'lucide-react'
+import {
+    DEFAULT_EE_CREDIT_CERT_ID_FORMAT,
+    DEFAULT_GROUP3_CERT_ID_FORMAT,
+    determineCategoryByYear,
+    formatSequentialCertId,
+    generateDeterministicCertCode,
+    isAutoRandomCertIdFormat
+} from '@/lib/certIdFormat'
 import QRCode from 'qrcode'
 import * as XLSX from 'xlsx'
 import JSZip from 'jszip'
@@ -715,6 +724,13 @@ export default function OrganizerCertificatesPage() {
     const [tempDbEventName, setTempDbEventName] = useState<string>('GDG-KARE Event Management Platform')
     const [savingDbEvent, setSavingDbEvent] = useState<boolean>(false)
 
+    // Dynamic Certificate ID Format Configuration (Group 3 & EE Credit)
+    const [group3CertIdFormat, setGroup3CertIdFormat] = useState<string>(DEFAULT_GROUP3_CERT_ID_FORMAT)
+    const [eeCreditCertIdFormat, setEeCreditCertIdFormat] = useState<string>(DEFAULT_EE_CREDIT_CERT_ID_FORMAT)
+    const [tempGroup3CertIdFormat, setTempGroup3CertIdFormat] = useState<string>(DEFAULT_GROUP3_CERT_ID_FORMAT)
+    const [tempEeCreditCertIdFormat, setTempEeCreditCertIdFormat] = useState<string>(DEFAULT_EE_CREDIT_CERT_ID_FORMAT)
+    const [savingCertIdConfig, setSavingCertIdConfig] = useState<boolean>(false)
+
     const activeEventName = useMemo(() => {
         return dataSource === 'db' ? (dbEventName.trim() || 'GDG-KARE Event Management Platform') : (excelEventName.trim() || 'GDG-KARE Event')
     }, [dataSource, dbEventName, excelEventName])
@@ -1161,34 +1177,11 @@ export default function OrganizerCertificatesPage() {
     const certCodeCacheRef = useRef<Map<string, string>>(new Map())
 
     /**
-     * Deterministic hash generation for offline / Excel participants vs DB participants.
-     * Uses different prime seeds and salts for DB vs Excel so that even if a student
-     * has the exact same reg_no/details in both DB and an Excel sheet, their unique IDs
-     * are strictly distinct and never collide!
-     */
-    const generateDeterministicCertCode = (identifier: string, tier: string = '', source: 'db' | 'excel' = 'db'): string => {
-        const salt = source === 'excel' ? 'GDG_KARE_EXCEL_SPREADSHEET_2026' : 'GDG_KARE_DATABASE_STUDENT_2026'
-        const input = `${identifier.trim().toUpperCase()}::${tier.trim().toUpperCase()}::${salt}`
-        let h1 = source === 'excel' ? 0xcafebabe : 0xdeadbeef
-        let h2 = source === 'excel' ? 0x8badf00d : 0x41c6ce57
-        for (let i = 0; i < input.length; i++) {
-            const ch = input.charCodeAt(i)
-            h1 = Math.imul(h1 ^ ch, 2654435761)
-            h2 = Math.imul(h2 ^ ch, 1597334677)
-        }
-        h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
-        h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
-
-        const partA = Math.abs(h1).toString(36).padStart(4, '0').slice(-4).toUpperCase()
-        const partB = Math.abs(h2).toString(36).padStart(4, '0').slice(-4).toUpperCase()
-        return `GDG-KARE-${partA}-${partB}`
-    }
-
-    /**
      * Resolves the permanent unique certificate code for a participant with complete DB vs Excel isolation:
      * - DB participants: Check Supabase DB (issuedCertificates), DB session cache, DB localStorage.
      * - Excel participants: Check Excel column, Excel session cache, Excel localStorage.
      *   NEVER checks DB, and never shares keys with DB participants!
+     * Uses group3CertIdFormat & eeCreditCertIdFormat configured from the Step 1 boxes.
      */
     const getExistingOrNewCertCode = (p?: ParticipantRecord | null, tier?: string): string => {
         const isExcel = p?.id?.startsWith('excel_') || dataSource === 'excel'
@@ -1202,10 +1195,17 @@ export default function OrganizerCertificatesPage() {
         const cleanId = (p.id || '').trim().toLowerCase()
         const cleanName = (p.name || '').trim().toLowerCase()
         const targetTier = (tier || '').trim().toLowerCase()
+        const resolvedCategory = p.category || determineCategoryByYear(p.year)
+        const activeFormat = resolvedCategory === 'Group 3'
+            ? group3CertIdFormat
+            : resolvedCategory === 'EE Credit'
+                ? eeCreditCertIdFormat
+                : 'AUTO'
 
-        // Namespaced keys guarantee 100% isolation between DB and Excel participants
-        const specificKey = `${source}:${cleanReg || cleanId || cleanName}_${targetTier}`
-        const generalKey = `${source}:${cleanReg || cleanId || cleanName}`
+        // Namespaced keys guarantee isolation between DB vs Excel and invalidate automatically if format changes
+        const formatTag = isAutoRandomCertIdFormat(activeFormat) ? 'AUTO' : activeFormat.trim()
+        const specificKey = `${source}:${cleanReg || cleanId || cleanName}_${targetTier}:${formatTag}`
+        const generalKey = `${source}:${cleanReg || cleanId || cleanName}:${formatTag}`
 
         if (!isExcel) {
             // 1. Check existing DB certificates (STRICTLY FOR DB PARTICIPANTS ONLY!)
@@ -1272,16 +1272,15 @@ export default function OrganizerCertificatesPage() {
             return code
         }
 
-        // Check if participant belongs to Non CGPA Group 3 (their cert id is S.no-GDG-KARE)
-        const isGroup3 = p.category === 'Group 3' || determineCategoryByYear(p.year) === 'Group 3'
-        if (isGroup3) {
-            const g3List = participants.filter(item => item.category === 'Group 3' || determineCategoryByYear(item.year) === 'Group 3')
-            const g3Idx = g3List.findIndex(item => (cleanReg && (item.reg_no || '').trim().toLowerCase() === cleanReg) || (cleanId && item.id === p.id))
-            if (g3Idx >= 0) {
-                const group3Code = `${g3Idx + 1}-GDG-KARE`
-                certCodeCacheRef.current.set(specificKey, group3Code)
-                certCodeCacheRef.current.set(generalKey, group3Code)
-                return group3Code
+        // Category-configured custom sequential ID format (Group 3 or EE Credit)
+        if ((resolvedCategory === 'Group 3' || resolvedCategory === 'EE Credit') && !isAutoRandomCertIdFormat(activeFormat)) {
+            const catList = participants.filter(item => (item.category || determineCategoryByYear(item.year)) === resolvedCategory)
+            const catIdx = catList.findIndex(item => (cleanReg && (item.reg_no || '').trim().toLowerCase() === cleanReg) || (cleanId && item.id === p.id))
+            if (catIdx >= 0) {
+                const customCode = formatSequentialCertId(activeFormat, catIdx + 1)
+                certCodeCacheRef.current.set(specificKey, customCode)
+                certCodeCacheRef.current.set(generalKey, customCode)
+                return customCode
             }
         }
 
@@ -1592,6 +1591,22 @@ export default function OrganizerCertificatesPage() {
                             localStorage.setItem('hackare_excel_event_name', data.excelEventName)
                         } catch { }
                     }
+                    if (typeof data.group3CertIdFormat === 'string') {
+                        const fmt = data.group3CertIdFormat.trim() || DEFAULT_GROUP3_CERT_ID_FORMAT
+                        setGroup3CertIdFormat(fmt)
+                        setTempGroup3CertIdFormat(fmt)
+                        try {
+                            localStorage.setItem('hackare_group3_cert_format', fmt)
+                        } catch { }
+                    }
+                    if (typeof data.eeCreditCertIdFormat === 'string') {
+                        const fmt = data.eeCreditCertIdFormat.trim() || DEFAULT_EE_CREDIT_CERT_ID_FORMAT
+                        setEeCreditCertIdFormat(fmt)
+                        setTempEeCreditCertIdFormat(fmt)
+                        try {
+                            localStorage.setItem('hackare_ee_cert_format', fmt)
+                        } catch { }
+                    }
                 }
             }
         } catch (err) {
@@ -1626,6 +1641,60 @@ export default function OrganizerCertificatesPage() {
             showToast('info', 'Event name updated locally!')
         } finally {
             setSavingDbEvent(false)
+        }
+    }
+
+    const handleSaveCertIdFormats = async (
+        target: 'group3' | 'ee' | 'both',
+        overrideGroup3?: string,
+        overrideEe?: string
+    ) => {
+        const nextGroup3 = (overrideGroup3 !== undefined ? overrideGroup3 : tempGroup3CertIdFormat).trim() || 'AUTO'
+        const nextEe = (overrideEe !== undefined ? overrideEe : tempEeCreditCertIdFormat).trim() || 'AUTO'
+
+        setGroup3CertIdFormat(nextGroup3)
+        setTempGroup3CertIdFormat(nextGroup3)
+        setEeCreditCertIdFormat(nextEe)
+        setTempEeCreditCertIdFormat(nextEe)
+
+        try {
+            localStorage.setItem('hackare_group3_cert_format', nextGroup3)
+            localStorage.setItem('hackare_ee_cert_format', nextEe)
+            localStorage.removeItem('hackare_cert_codes')
+            localStorage.removeItem('hackare_excel_cert_codes')
+        } catch { }
+        certCodeCacheRef.current.clear()
+
+        setSavingCertIdConfig(true)
+        try {
+            const res = await fetch('/api/organizer/event-config', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    group3CertIdFormat: nextGroup3,
+                    eeCreditCertIdFormat: nextEe,
+                    syncGroup3Ids: target === 'group3' || target === 'both',
+                    syncEeCreditIds: target === 'ee' || target === 'both'
+                })
+            })
+            const data = await res.json().catch(() => ({}))
+            if (res.ok && data.success) {
+                await fetchIssuedCertificates()
+                const updatedTotal = (data.group3UpdatedCount || 0) + (data.eeCreditUpdatedCount || 0)
+                showToast(
+                    'success',
+                    updatedTotal > 0
+                        ? `Saved Certificate ID format & updated ${updatedTotal} database certificate record(s)!`
+                        : 'Saved Certificate ID format configuration to database!'
+                )
+            } else {
+                showToast('error', data.error || 'Failed to save Certificate ID format to database.')
+            }
+        } catch (err: any) {
+            console.warn('Could not sync cert ID format to backend:', err)
+            showToast('error', `Error saving Certificate ID format: ${err.message || 'Network error'}`)
+        } finally {
+            setSavingCertIdConfig(false)
         }
     }
 
@@ -1701,6 +1770,16 @@ export default function OrganizerCertificatesPage() {
             if (savedDbSm) {
                 const parsed = JSON.parse(savedDbSm)
                 if (Array.isArray(parsed) && parsed.length > 0) setDbSpecialMentionTeams(parsed)
+            }
+            const savedG3Fmt = localStorage.getItem('hackare_group3_cert_format')
+            if (savedG3Fmt) {
+                setGroup3CertIdFormat(savedG3Fmt)
+                setTempGroup3CertIdFormat(savedG3Fmt)
+            }
+            const savedEeFmt = localStorage.getItem('hackare_ee_cert_format')
+            if (savedEeFmt) {
+                setEeCreditCertIdFormat(savedEeFmt)
+                setTempEeCreditCertIdFormat(savedEeFmt)
             }
         } catch { }
 
@@ -1816,15 +1895,7 @@ export default function OrganizerCertificatesPage() {
     // 1. DATA SOURCE HANDLERS
     // =========================================================================
 
-    // Helper: 2nd year participants are Group 3, all remaining years are EE Credit
-    const determineCategoryByYear = (yearStr?: string): 'Group 3' | 'EE Credit' => {
-        if (!yearStr) return 'EE Credit'
-        const clean = String(yearStr).toLowerCase().trim()
-        if (clean.includes('2nd') || clean.includes('second') || /^2(\s|$|nd)/.test(clean)) {
-            return 'Group 3'
-        }
-        return 'EE Credit'
-    }
+    // Helper imported from @/lib/certIdFormat: determineCategoryByYear
 
     const fetchDbParticipants = async () => {
         setLoadingParticipants(true)
@@ -2551,7 +2622,7 @@ export default function OrganizerCertificatesPage() {
                 const origin = typeof window !== 'undefined' ? window.location.origin : ''
                 const verifyUrl = token
                     ? `${origin}/verify-certificate?token=${encodeURIComponent(token)}`
-                    : `${origin}/verify-certificate?id=${certCode}`
+                    : `${origin}/verify-certificate?id=${encodeURIComponent(certCode)}`
 
                 // 1. Draw Template
                 ctx.clearRect(0, 0, width, height)
@@ -2838,7 +2909,7 @@ export default function OrganizerCertificatesPage() {
                 const origin = typeof window !== 'undefined' ? window.location.origin : ''
                 const verifyUrl = token
                     ? `${origin}/verify-certificate?token=${encodeURIComponent(token)}`
-                    : `${origin}/verify-certificate?id=${certCode}`
+                    : `${origin}/verify-certificate?id=${encodeURIComponent(certCode)}`
 
                 // 1. Template
                 ctx.clearRect(0, 0, asset.width, asset.height)
@@ -3057,7 +3128,7 @@ export default function OrganizerCertificatesPage() {
         const origin = typeof window !== 'undefined' ? window.location.origin : ''
         const verifyUrl = certToken
             ? `${origin}/verify-certificate?token=${encodeURIComponent(certToken)}`
-            : `${origin}/verify-certificate?id=${certCode}`
+            : `${origin}/verify-certificate?id=${encodeURIComponent(certCode)}`
 
         await ensureProductSansLoaded()
 
@@ -3250,7 +3321,7 @@ export default function OrganizerCertificatesPage() {
         const origin = typeof window !== 'undefined' ? window.location.origin : ''
         const verifyUrl = certToken
             ? `${origin}/verify-certificate?token=${encodeURIComponent(certToken)}`
-            : `${origin}/verify-certificate?id=${certCode}`
+            : `${origin}/verify-certificate?id=${encodeURIComponent(certCode)}`
 
         await ensureProductSansLoaded()
 
@@ -4871,6 +4942,135 @@ export default function OrganizerCertificatesPage() {
                         )}
 
 
+
+                        {/* Certificate ID Format Configuration Boxes (Group 3 & EE Credit) */}
+                        <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-4 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                    <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                                        <Hash size={14} />
+                                    </div>
+                                    <div>
+                                        <h3 className="text-xs font-bold text-gray-900">
+                                            Certificate ID Format Configuration
+                                        </h3>
+                                        <p className="text-[11px] text-gray-500">
+                                            Configure IDs without code changes. Use <code className="px-1 py-0.5 bg-white border border-gray-200 rounded text-[10px] font-bold">{'{sno}'}</code> for serial number or <code className="px-1 py-0.5 bg-white border border-gray-200 rounded text-[10px] font-bold">AUTO</code> for random IDs.
+                                        </p>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={savingCertIdConfig}
+                                    onClick={() => handleSaveCertIdFormats('both')}
+                                    className="px-3.5 py-1.5 bg-slate-900 hover:bg-black disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                                    title="Save both formats & update matching DB certificate IDs"
+                                >
+                                    {savingCertIdConfig ? <RefreshCw size={12} className="animate-spin" /> : <Save size={12} />}
+                                    <span>{savingCertIdConfig ? 'Syncing...' : 'Save & Apply Both'}</span>
+                                </button>
+                            </div>
+
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                {/* Group 3 ID Box */}
+                                <div className="bg-white border border-indigo-200 rounded-xl p-3 space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <label htmlFor="group3-cert-id-input" className="text-xs font-bold text-indigo-900 flex items-center gap-1.5">
+                                            <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-extrabold uppercase">Group 3</span>
+                                            <span>Non-CGPA / 2nd Year ID</span>
+                                        </label>
+                                        <button
+                                            type="button"
+                                            disabled={savingCertIdConfig}
+                                            onClick={() => handleSaveCertIdFormats('group3', 'AUTO', undefined)}
+                                            className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 hover:underline cursor-pointer"
+                                            title="Switch Group 3 to random auto-generated IDs"
+                                        >
+                                            Use Random
+                                        </button>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        <input
+                                            id="group3-cert-id-input"
+                                            type="text"
+                                            value={tempGroup3CertIdFormat}
+                                            onChange={(e) => setTempGroup3CertIdFormat(e.target.value)}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter') handleSaveCertIdFormats('group3')
+                                            }}
+                                            placeholder="e.g. KARE/CSE/ReBuildX/II/{sno} or AUTO"
+                                            className="flex-1 px-3 py-1.5 bg-slate-50 border border-indigo-200 rounded-lg text-xs font-mono font-bold text-gray-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                        />
+                                        <button
+                                            type="button"
+                                            disabled={savingCertIdConfig}
+                                            onClick={() => handleSaveCertIdFormats('group3')}
+                                            className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-1 transition-all cursor-pointer shrink-0"
+                                        >
+                                            <Check size={12} />
+                                            <span>Apply</span>
+                                        </button>
+                                    </div>
+                                    <div className="text-[11px] text-gray-500 flex items-center justify-between">
+                                        <span>Preview (S.No 1):</span>
+                                        <code className="font-mono font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100">
+                                            {isAutoRandomCertIdFormat(tempGroup3CertIdFormat)
+                                                ? 'GDG-KARE-XXXX-XXXX (Random)'
+                                                : formatSequentialCertId(tempGroup3CertIdFormat, 1)}
+                                        </code>
+                                    </div>
+                                </div>
+
+                                {/* EE Credit ID Box */}
+                                <div className="bg-white border border-amber-200 rounded-xl p-3 space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <label htmlFor="ee-cert-id-input" className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
+                                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-extrabold uppercase">EE Credit</span>
+                                            <span>3rd / 4th Year ID</span>
+                                        </label>
+                                        <button
+                                            type="button"
+                                            disabled={savingCertIdConfig}
+                                            onClick={() => handleSaveCertIdFormats('ee', undefined, 'AUTO')}
+                                            className="text-[10px] font-bold text-amber-700 hover:text-amber-900 hover:underline cursor-pointer"
+                                            title="Reset EE Credit to random auto-generated IDs"
+                                        >
+                                            Reset to Auto Random
+                                        </button>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        <input
+                                            id="ee-cert-id-input"
+                                            type="text"
+                                            value={tempEeCreditCertIdFormat}
+                                            onChange={(e) => setTempEeCreditCertIdFormat(e.target.value)}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter') handleSaveCertIdFormats('ee')
+                                            }}
+                                            placeholder="AUTO (Random) or custom e.g. KARE/CSE/ReBuildX/III/{sno}"
+                                            className="flex-1 px-3 py-1.5 bg-slate-50 border border-amber-200 rounded-lg text-xs font-mono font-bold text-gray-900 focus:ring-2 focus:ring-amber-500 focus:outline-none"
+                                        />
+                                        <button
+                                            type="button"
+                                            disabled={savingCertIdConfig}
+                                            onClick={() => handleSaveCertIdFormats('ee')}
+                                            className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-1 transition-all cursor-pointer shrink-0"
+                                        >
+                                            <Check size={12} />
+                                            <span>Apply</span>
+                                        </button>
+                                    </div>
+                                    <div className="text-[11px] text-gray-500 flex items-center justify-between">
+                                        <span>Preview (S.No 1):</span>
+                                        <code className="font-mono font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-100">
+                                            {isAutoRandomCertIdFormat(tempEeCreditCertIdFormat)
+                                                ? 'GDG-KARE-XXXX-XXXX (Random)'
+                                                : formatSequentialCertId(tempEeCreditCertIdFormat, 1)}
+                                        </code>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
 
                         {/* Category & Team Filter & Selection Tools */}
                         <div className="flex flex-wrap items-center justify-between gap-4 text-xs bg-slate-50 p-4 rounded-xl border border-gray-200">
@@ -6870,7 +7070,7 @@ export default function OrganizerCertificatesPage() {
                                                 </td>
                                                 <td className="py-3 px-4 text-right">
                                                     <Link
-                                                        href={`/verify-certificate?id=${c.certificate_code}`}
+                                                        href={`/verify-certificate?id=${encodeURIComponent(c.certificate_code || '')}`}
                                                         target="_blank"
                                                         className="inline-flex items-center gap-1 text-emerald-600 hover:text-emerald-700 font-bold"
                                                     >

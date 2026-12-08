@@ -47,8 +47,13 @@ export async function GET(request: Request) {
         }
 
         if (usersError) {
-            console.error('Error fetching participants:', usersError)
-            return NextResponse.json({ error: usersError.message }, { status: 500 })
+            const rawMsg = typeof usersError.message === 'string' ? usersError.message : ''
+            const isPausedOrHtml = rawMsg.trimStart().startsWith('<') || rawMsg.includes('hibernation-pool') || rawMsg.includes('526')
+            const friendlyMsg = isPausedOrHtml
+                ? 'Supabase database is unreachable or paused (Error 526). Please restore/resume the project in your Supabase Dashboard.'
+                : rawMsg
+            console.error('Error fetching participants:', friendlyMsg)
+            return NextResponse.json({ error: friendlyMsg }, { status: 503 })
         }
 
         // Fetch all team memberships

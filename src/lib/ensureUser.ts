@@ -42,6 +42,23 @@ export function invalidateUserCache(key?: string) {
     userCache.delete(key.toLowerCase().trim())
 }
 
+function formatSupabaseError(err: unknown) {
+    if (!err || typeof err !== 'object') return { raw: String(err) }
+    const e = err as Record<string, any>
+    const rawMsg = typeof e.message === 'string' ? e.message : ''
+    const isHtml = rawMsg.trimStart().startsWith('<!DOCTYPE') || rawMsg.trimStart().startsWith('<html')
+    return {
+        code: e.code ?? e.error_code ?? e.status,
+        name: e.name ?? e.error_name,
+        title: e.title,
+        message: isHtml
+            ? `Non-JSON HTML response from Supabase (check if project is paused/hibernating): ${rawMsg.match(/<title>([^<]+)<\/title>/i)?.[1] || 'HTML error page'}`
+            : rawMsg || e.detail || 'Unknown Supabase error',
+        details: e.details,
+        hint: e.hint,
+    }
+}
+
 /**
  * Ensures the authenticated user exists in the public.users database table.
  * Uses in-memory caching to eliminate redundant DB queries on high concurrency.
@@ -64,10 +81,11 @@ export async function ensureDbUser(sessionUser: { id?: string; email?: string; n
     }
 
     const supabase = await createAdminClient()
+    let hasQueryError = false
 
     // 1. Try finding user by ID
     if (sessionUser.id) {
-        const { data: userById } = await supabase
+        const { data: userById, error: idError } = await supabase
             .from('users')
             .select('*')
             .eq('id', sessionUser.id)
@@ -77,11 +95,17 @@ export async function ensureDbUser(sessionUser: { id?: string; email?: string; n
             setCachedUser(userById as DbUser)
             return userById as DbUser
         }
+
+        // Ignore invalid UUID syntax (22P02) so we still fall back to email lookup
+        if (idError && idError.code !== '22P02') {
+            hasQueryError = true
+            console.error('[ensureDbUser] Error querying user by ID:', formatSupabaseError(idError))
+        }
     }
 
     // 2. Try finding user by email
     if (emailLower) {
-        const { data: userByEmail } = await supabase
+        const { data: userByEmail, error: emailError } = await supabase
             .from('users')
             .select('*')
             .eq('email', emailLower)
@@ -91,6 +115,16 @@ export async function ensureDbUser(sessionUser: { id?: string; email?: string; n
             setCachedUser(userByEmail as DbUser)
             return userByEmail as DbUser
         }
+
+        if (emailError) {
+            hasQueryError = true
+            console.error('[ensureDbUser] Error querying user by email:', formatSupabaseError(emailError))
+        }
+    }
+
+    // Avoid attempting a blind insert when database reads themselves failed (e.g. paused project / network outage)
+    if (hasQueryError) {
+        return null
     }
 
     // 3. User does not exist in users table -> Insert now using Admin client
@@ -111,7 +145,7 @@ export async function ensureDbUser(sessionUser: { id?: string; email?: string; n
         .single()
 
     if (insertError) {
-        console.error('[ensureDbUser] Error inserting user into public.users:', insertError)
+        console.error('[ensureDbUser] Error inserting user into public.users:', formatSupabaseError(insertError))
         
         // Concurrent insert fallback
         if (emailLower) {
